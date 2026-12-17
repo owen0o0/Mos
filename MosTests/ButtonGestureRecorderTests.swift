@@ -161,4 +161,34 @@ final class ButtonGestureRecorderTests: XCTestCase {
         XCTAssertEqual(delegate.cancelledCount, 1)
         XCTAssertFalse(recorder.isRecording)
     }
+
+    func testInvalidKeyboardInput_escalatesRejectionCounter() {
+        for _ in 0..<5 {
+            recorder.handleKeyDown(code: 0, modifiers: [])
+        }
+        XCTAssertTrue(delegate.recorded.isEmpty)
+        XCTAssertEqual(recorder.testingPreviousRejection, .modifierFirst)
+        XCTAssertEqual(recorder.testingConsecutiveRejections, 5)
+    }
+
+    func testPrimaryMouseButton_rejectedWithOriginalReason() {
+        recorder.handleButtonDown(button: 0, modifiers: .maskCommand)
+        XCTAssertTrue(delegate.recorded.isEmpty)
+        XCTAssertEqual(recorder.testingPreviousRejection, .primaryButtons)
+        XCTAssertEqual(recorder.testingConsecutiveRejections, 1)
+    }
+
+    func testModifierPress_clearsModifierFirstRejection() {
+        recorder.handleKeyDown(code: 0, modifiers: [])
+        XCTAssertEqual(recorder.testingConsecutiveRejections, 1)
+
+        let event = CGEvent(source: nil)!
+        event.type = .flagsChanged
+        event.flags = .maskCommand
+        recorder.handleModifierFlagsChanged(event)
+
+        XCTAssertNil(recorder.testingPreviousRejection)
+        XCTAssertEqual(recorder.testingConsecutiveRejections, 0)
+        XCTAssertTrue(recorder.isRecording)
+    }
 }

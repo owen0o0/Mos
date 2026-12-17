@@ -56,6 +56,10 @@ final class ButtonGestureRecorder {
     private var interceptor: Interceptor?
     private var hidEventObserver: NSObjectProtocol?
     private var keyPopover: KeyPopover?
+    private var primaryClickMonitor: Any?
+    private var recordingContextObservers: [NSObjectProtocol] = []
+    private var previousRejection: KeyPopover.RecordingHint?
+    private var consecutiveRejections = 0
 
     private var currentButton: UInt16?
     private var currentModifiers: CGEventFlags = []
@@ -81,6 +85,9 @@ final class ButtonGestureRecorder {
         keyPopover = KeyPopover()
         // 与原版录制弹窗一致: 点击其他位置不自动关闭, 由 ESC 或超时结束录制.
         keyPopover?.show(at: sourceView, behavior: .applicationDefined)
+        if let window = sourceView.window {
+            observeRecordingWindow(window)
+        }
         LogiCenter.shared.beginKeyRecording(includingPrimaryButtons: false)
 
         installEventTap()
@@ -102,6 +109,12 @@ final class ButtonGestureRecorder {
             NotificationCenter.default.removeObserver(observer)
             hidEventObserver = nil
         }
+        if let monitor = primaryClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            primaryClickMonitor = nil
+        }
+        recordingContextObservers.forEach(NotificationCenter.default.removeObserver)
+        recordingContextObservers.removeAll()
         keyPopover?.hide()
         keyPopover = nil
         LogiCenter.shared.endKeyRecording()
@@ -125,11 +138,20 @@ final class ButtonGestureRecorder {
         resetSession()
     }
 
+#if DEBUG
+    var testingConsecutiveRejections: Int { consecutiveRejections }
+    var testingPreviousRejection: KeyPopover.RecordingHint? { previousRejection }
+#endif
+
     // MARK: - 事件处理 (主线程, 测试可直接调用)
 
     func handleButtonDown(button: UInt16, modifiers: CGEventFlags) {
         assertMainThread()
         guard isRecording else { return }
+        if KeyCode.mouseMainKeys.contains(button) || LogiCenter.isPrimaryMouseButton(button) {
+            rejectInput(.primaryButtons)
+            return
+        }
 
         // 会话未开始: 用第一个按下的按钮建立会话
         if currentButton == nil {
@@ -197,8 +219,7 @@ final class ButtonGestureRecorder {
             device: nil
         )
         guard event.isRecordable else {
-            keyPopover?.keyPreview.shakeWarning()
-            keyPopover?.showHint(.modifierFirst)
+            rejectInput(.modifierFirst)
             return
         }
         finalizeKeyboard(code: code, modifiers: modifiers)
@@ -208,6 +229,14 @@ final class ButtonGestureRecorder {
     func handleModifierFlagsChanged(_ event: CGEvent) {
         assertMainThread()
         guard isRecording, currentButton == nil else { return }
+        if event.hasModifiers {
+            if previousRejection == .modifierFirst {
+                previousRejection = nil
+                consecutiveRejections = 0
+                keyPopover?.showHint(nil)
+            }
+            startTimeoutTimer()
+        }
         keyPopover?.keyPreview.updateForRecording(from: event)
     }
 
@@ -266,6 +295,41 @@ final class ButtonGestureRecorder {
         delegate?.buttonGestureRecorder(self, didRecord: code, modifiers: modifiers, trigger: trigger)
     }
 
+    /// 与原版 KeyRecorder 一致: 连续拒绝次数决定提示升级 (5 次显示原因, 10 次提示 ESC).
+    private func rejectInput(_ reason: KeyPopover.RecordingHint) {
+        if previousRejection != reason {
+            consecutiveRejections = 0
+            previousRejection = reason
+        }
+        consecutiveRejections += 1
+        keyPopover?.keyPreview.shakeWarning()
+        switch consecutiveRejections {
+        case 1..<5: keyPopover?.showHint(nil)
+        case 5..<10: keyPopover?.showHint(reason)
+        default: keyPopover?.showHint(.escape)
+        }
+    }
+
+    private func observeRecordingWindow(_ window: NSWindow) {
+        primaryClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak window] event in
+            guard let self, self.isRecording, let clicked = event.window,
+                  event.cgEvent?.getIntegerValueField(.eventSourceUserData) != MosEventMarker.syntheticCustom else { return event }
+            if clicked === window || clicked === self.keyPopover?.keyPreview.window {
+                self.rejectInput(.primaryButtons)
+            } else {
+                self.stopRecording()
+            }
+            return event
+        }
+        let center = NotificationCenter.default
+        let stop: (Notification) -> Void = { [weak self] _ in self?.stopRecording() }
+        recordingContextObservers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main, using: stop))
+        recordingContextObservers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main, using: stop))
+        recordingContextObservers.append(center.addObserver(forName: NSWindow.willMiniaturizeNotification, object: window, queue: .main, using: stop))
+        recordingContextObservers.append(center.addObserver(forName: .mosInputPermissionChanged, object: nil, queue: .main, using: stop))
+        recordingContextObservers.append(center.addObserver(forName: .mosAccessibilityPermissionLost, object: nil, queue: .main, using: stop))
+    }
+
     private func finalize(_ duration: ButtonTriggerDuration, level: Int) {
         guard let button = currentButton else { return }
         let modifiers = currentModifiers
@@ -282,6 +346,8 @@ final class ButtonGestureRecorder {
         dragDetected = false
         scrollDetected = false
         pressLocation = nil
+        previousRejection = nil
+        consecutiveRejections = 0
     }
 
     private func cancelTimers() {
@@ -296,6 +362,8 @@ final class ButtonGestureRecorder {
     }
 
     private func startTimeoutTimer() {
+        timeoutTimer?.invalidate()
+        timeoutTimer = nil
         let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
             self?.cancel()
         }
