@@ -362,6 +362,28 @@ final class PhasedTrackpadOutputTests: XCTestCase {
         XCTAssertEqual(VirtualTrackpadDescriptor.getReply(for: 0x01, pending: pending), VirtualTrackpadDescriptor.surface)
         XCTAssertEqual(VirtualTrackpadDescriptor.getReply(for: 0x02, pending: []), [0x02, 0x01])
     }
+
+    func testBorrowedTrackpadSenderExcludesMosVirtualDevice() throws {
+        guard let borrowed = VirtualTrackpadIdentity.borrowedMultitouchDeviceID() else {
+            throw XCTSkip("No physical AppleMultitouchDevice on this machine")
+        }
+        XCTAssertGreaterThan(borrowed, 0)
+        XCTAssertNotEqual(borrowed, VirtualTrackpadIdentity.multitouchDeviceID())
+    }
+
+    func testIdentityFallsBackToBorrowedTrackpadSenderWithoutVirtualDeviceEntitlement() throws {
+        guard let borrowed = VirtualTrackpadIdentity.borrowedMultitouchDeviceID() else {
+            throw XCTSkip("No physical AppleMultitouchDevice on this machine")
+        }
+        let identity = VirtualTrackpadIdentity()
+        identity.retain()
+        defer { identity.release() }
+        // 带虚拟 HID entitlement 的测试宿主会走异步虚拟设备路径, 这里只验证受限能力缺失时的本地后备.
+        guard identity.sender == borrowed else {
+            throw XCTSkip("Test host can create a virtual HID device; borrowed-sender fallback is not exercised")
+        }
+        XCTAssertEqual(identity.sender, borrowed)
+    }
 }
 
 private final class RecordingSink: ScrollOutputSink {

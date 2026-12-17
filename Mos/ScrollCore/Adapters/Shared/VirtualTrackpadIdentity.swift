@@ -59,6 +59,7 @@ final class VirtualTrackpadIdentity {
 
         guard let created = HIDVirtualDevice(properties: VirtualTrackpadDescriptor.properties) else {
             NSLog("VirtualTrackpadIdentity: HIDVirtualDevice creation failed (missing com.apple.developer.hid.virtual.device?)")
+            borrowExistingTrackpadSender(ifGeneration: current)
             return
         }
         os_unfair_lock_lock(&lock)
@@ -75,9 +76,19 @@ final class VirtualTrackpadIdentity {
                 }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
+            self?.borrowExistingTrackpadSender(ifGeneration: current)
             NSLog("VirtualTrackpadIdentity: AppleMultitouchDevice did not appear")
         }
         #endif
+    }
+
+    /// 不受限 entitlement 的本地后备: 借用本机已有 AppleMultitouchDevice 的 sender.
+    /// 只有触控板类设备的 sender 可用; 无触控板时仍然降级. 正常带 entitlement 的构建
+    /// 会先创建虚拟设备, 不会走到这里.
+    private func borrowExistingTrackpadSender(ifGeneration expected: Int) {
+        guard let borrowed = Self.borrowedMultitouchDeviceID() else { return }
+        NSLog("VirtualTrackpadIdentity: falling back to an existing trackpad sender")
+        setSender(borrowed, ifGeneration: expected)
     }
 
     private func destroy() {
@@ -108,5 +119,35 @@ final class VirtualTrackpadIdentity {
             service = IOIteratorNext(iterator)
         }
         return result
+    }
+
+    /// 查找本机已有的物理/内置 AppleMultitouchDevice 注册表 ID (排除 Mos 自己的虚拟设备).
+    /// 优先内置触控板, 因为它不会像外接触控板那样被断开.
+    static func borrowedMultitouchDeviceID() -> Int64? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMasterPortDefault, IOServiceMatching("AppleMultitouchDevice"), &iterator) == KERN_SUCCESS else {
+            return nil
+        }
+        defer { IOObjectRelease(iterator) }
+        var internalID: Int64?
+        var fallbackID: Int64?
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            let serial = IORegistryEntryCreateCFProperty(service, "SerialNumber" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+            let product = IORegistryEntryCreateCFProperty(service, "Product" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String
+            var entry: UInt64 = 0
+            if serial != VirtualTrackpadDescriptor.serialNumber,
+               IORegistryEntryGetRegistryEntryID(service, &entry) == KERN_SUCCESS {
+                let id = Int64(bitPattern: entry)
+                if let product, product.localizedCaseInsensitiveContains("internal") {
+                    internalID = id
+                } else if fallbackID == nil {
+                    fallbackID = id
+                }
+            }
+            IOObjectRelease(service)
+            service = IOIteratorNext(iterator)
+        }
+        return internalID ?? fallbackID
     }
 }
