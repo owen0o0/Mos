@@ -41,12 +41,29 @@ class PreferencesApplicationViewController: NSViewController {
         syncViewWithOptions()
         // 初始化按钮状态
         updateDelButtonState()
+        // 外部通道 (CLI) 修改设置后刷新面板与列表
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleExternalOptionsChange),
+            name: .mosOptionsChangedExternally, object: nil
+        )
+    }
+
+    @objc private func handleExternalOptionsChange() {
+        syncViewWithOptions()
+        tableView.reloadData()
+        toggleNoDataHint()
+        updateDelButtonState()
     }
     override func viewWillAppear() {
         // 检查表格数据
         toggleNoDataHint()
         // 设置添加按钮回调
         setupAddButtonCallback()
+    }
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        // 重新计算表格尺寸
+        tableView.tile()
     }
     
     // 主添加按钮
@@ -225,7 +242,10 @@ extension PreferencesApplicationViewController: NSMenuDelegate {
             let icon = runningApplication.icon
                 ?? Utils.getApplicationIcon(fromPath: runningApplication.bundleURL?.path)
             let name = Utils.getApplicationName(fromPath: runningApplication.executableURL?.path)
-            let isExist = ScrollUtils.shared.getTargetApplication(from: runningApplication) !== nil
+            let isExist = ApplicationMatcher.match(
+                runningApplication: runningApplication,
+                in: Options.shared.application.applications
+            ) !== nil
             Utils.addMenuItem(
                 to: runningAndInstalledMenuChildrenContainer,
                 title: name,
@@ -239,9 +259,14 @@ extension PreferencesApplicationViewController: NSMenuDelegate {
         applicationSourceMenuControl.popUp(positioning: nil, at: targetPosition, in: targetView)
     }
     
-    // 添加应用
-    func appendApplicationWith(path: String) {
-        let application = Application(path: path)
+    // 添加应用 (Copy-on-Fork: 以当前全局滚动设置深拷贝作为初始值)
+    func appendApplicationWith(path: String, bundleIdentifier: String? = nil) {
+        let resolvedBundleID = bundleIdentifier ?? Bundle(path: path)?.bundleIdentifier
+        let application = Application(
+            path: path,
+            bundleIdentifier: resolvedBundleID,
+            scroll: Options.shared.scroll
+        )
         Options.shared.application.applications.append(application)
         tableView.reloadData()
         toggleNoDataHint()
@@ -249,6 +274,6 @@ extension PreferencesApplicationViewController: NSMenuDelegate {
     @objc func appendApplicationWithRunningApplication(_ sender: NSMenuItem!) {
         guard let runningApplication = sender.representedObject as? NSRunningApplication else { return }
         guard let executablePath = runningApplication.executableURL?.path else { return }
-        appendApplicationWith(path: executablePath)
+        appendApplicationWith(path: executablePath, bundleIdentifier: runningApplication.bundleIdentifier)
     }
 }

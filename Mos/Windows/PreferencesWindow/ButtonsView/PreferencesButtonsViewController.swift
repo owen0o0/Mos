@@ -69,6 +69,17 @@ class PreferencesButtonsViewController: NSViewController {
         loadOptionsToView()
         // 指示器: tooltip + 订阅 Manager 活动状态变化通知
         setupActivityIndicator()
+        // 外部通道 (CLI) 修改设置后刷新面板
+        // 注意方向: 此处必须用 loadOptionsToView (Options → 视图);
+        // syncViewWithOptions 是反向写入, 会拿旧视图数据覆盖外部改动
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleExternalOptionsChange),
+            name: .mosOptionsChangedExternally, object: nil
+        )
+    }
+
+    @objc private func handleExternalOptionsChange() {
+        loadOptionsToView()
     }
 
     override func viewWillAppear() {
@@ -83,6 +94,8 @@ class PreferencesButtonsViewController: NSViewController {
     }
 
     override func viewWillDisappear() {
+        super.viewWillDisappear()
+        gestureRecorder.stopRecording()
         // 切 tab / 关窗时彻底收敛 popover + 轮询, 避免后台空转.
         closeActivityPopoverIfNeeded()
     }

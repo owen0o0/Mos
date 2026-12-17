@@ -142,7 +142,9 @@ class ShortcutExecutor {
     private var scrollModificationCounts: [ScrollModificationKind: Int] = [:]
 
     private var testingMouseEventObserver: ((CGEvent) -> Void)?
-    private var testingKeyEventObserver: ((CGEvent) -> Void)?
+    #if DEBUG
+    var testingKeyboardEventObserver: ((CGEvent) -> Void)?
+    #endif
 
     /// 快速识别 Mos Scroll 三个 stateful 动作, 供事件热路径避免完整 action 解析。
     static func isMosScrollActionIdentifier(_ shortcutName: String) -> Bool {
@@ -165,7 +167,8 @@ class ShortcutExecutor {
         // 发送按键按下事件
         if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true) {
             keyDown.flags = CGEventFlags(rawValue: flags)
-            notifyOrPostKeyEvent(keyDown)
+            keyDown.setIntegerValueField(.eventSourceUserData, value: MosEventMarker.syntheticCustom)
+            postKeyboardEvent(keyDown)
         }
 
         // 发送按键抬起事件
@@ -173,16 +176,19 @@ class ShortcutExecutor {
             if preserveFlagsOnKeyUp {
                 keyUp.flags = CGEventFlags(rawValue: flags)
             }
-            notifyOrPostKeyEvent(keyUp)
+            keyUp.setIntegerValueField(.eventSourceUserData, value: MosEventMarker.syntheticCustom)
+            postKeyboardEvent(keyUp)
         }
     }
 
-    func setTestingKeyEventObserver(_ observer: @escaping (CGEvent) -> Void = { _ in }) {
-        testingKeyEventObserver = observer
-    }
-
-    func clearTestingKeyEventObserver() {
-        testingKeyEventObserver = nil
+    private func postKeyboardEvent(_ event: CGEvent) {
+        #if DEBUG
+        if let testingKeyboardEventObserver {
+            testingKeyboardEventObserver(event)
+            return
+        }
+        #endif
+        event.post(tap: .cghidEventTap)
     }
 
     /// 执行系统快捷键 (从SystemShortcut.Shortcut对象)
@@ -373,9 +379,14 @@ class ShortcutExecutor {
             return .mosScroll(role: scrollAction.role)
         }
         if shortcutName.hasPrefix("logi") {
+            guard SystemShortcut.getShortcut(named: shortcutName) != nil else { return nil }
             return .logiAction(identifier: shortcutName)
         }
         guard !shortcutName.isEmpty else { return nil }
+        guard SystemShortcut.getShortcut(named: shortcutName) != nil ||
+              SystemShortcut.resolveSystemShortcut(shortcutName) != nil else {
+            return nil
+        }
         return .systemShortcut(identifier: shortcutName)
     }
 
@@ -416,14 +427,14 @@ class ShortcutExecutor {
             }
             // 标记为 Mos 合成事件, 避免被 ScrollCore/ButtonCore/KeyRecorder 误处理
             event.setIntegerValueField(.eventSourceUserData, value: MosEventMarker.syntheticCustom)
-            event.post(tap: .cghidEventTap)
+            postKeyboardEvent(event)
         } else {
             // 普通键: 使用 keyDown/keyUp
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: phase == .down) else { return }
             event.flags = CGEventFlags(rawValue: modifiers)
             // 标记为 Mos 合成事件
             event.setIntegerValueField(.eventSourceUserData, value: MosEventMarker.syntheticCustom)
-            event.post(tap: .cghidEventTap)
+            postKeyboardEvent(event)
         }
     }
 
@@ -947,14 +958,6 @@ class ShortcutExecutor {
     private func notifyOrPostMouseEvent(_ event: CGEvent) {
         if let testingMouseEventObserver {
             testingMouseEventObserver(event)
-            return
-        }
-        event.post(tap: .cghidEventTap)
-    }
-
-    private func notifyOrPostKeyEvent(_ event: CGEvent) {
-        if let testingKeyEventObserver {
-            testingKeyEventObserver(event)
             return
         }
         event.post(tap: .cghidEventTap)

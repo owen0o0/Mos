@@ -474,7 +474,7 @@ final class ButtonRemapEngineTests: XCTestCase {
         ButtonUtils.shared.invalidateCache()
 
         var keyEvents: [(code: Int64, flags: UInt64, down: Bool)] = []
-        ShortcutExecutor.shared.setTestingKeyEventObserver { event in
+        ShortcutExecutor.shared.testingKeyboardEventObserver = { event in
             keyEvents.append((
                 code: event.getIntegerValueField(.keyboardEventKeycode),
                 flags: event.flags.rawValue,
@@ -494,7 +494,7 @@ final class ButtonRemapEngineTests: XCTestCase {
         XCTAssertTrue(keyEvents[0].down)
         XCTAssertFalse(keyEvents[1].down)
 
-        ShortcutExecutor.shared.clearTestingKeyEventObserver()
+        ShortcutExecutor.shared.testingKeyboardEventObserver = nil
     }
 
     func testSystemDefinedEvent_postsDownAndUp() {

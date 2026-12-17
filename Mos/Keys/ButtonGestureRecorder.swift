@@ -80,7 +80,7 @@ final class ButtonGestureRecorder {
 
         keyPopover = KeyPopover()
         keyPopover?.show(at: sourceView)
-        LogiCenter.shared.beginKeyRecording()
+        LogiCenter.shared.beginKeyRecording(includingPrimaryButtons: false)
 
         installEventTap()
         observeHIDEvents()

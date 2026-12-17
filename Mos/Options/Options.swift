@@ -7,12 +7,12 @@
 //
 
 import Cocoa
-import LoginServiceKit
 import ServiceManagement
 
 struct OptionItem {
     struct General {
         static let OptionsExist = "optionsExist"
+        static let SchemaVersion = "optionsSchemaVersion"
         static let HideStatusItem = "hideStatusItem"
     }
 
@@ -36,6 +36,15 @@ struct OptionItem {
         static let SmoothSimTrackpad = "smoothSimTrackpad"
         static let SmoothVertical = "smoothVertical"
         static let SmoothHorizontal = "smoothHorizontal"
+        // Keep the key used by the earlier refresh-rate experiment.
+        static let NormalizeTiming = "scrollFrameSync"
+        static let TimeNormalization = "scrollTimeNormalization"
+        static let ScreenFrameClock = "scrollScreenFrameClock"
+
+        static func readNormalizeTiming(from defaults: UserDefaults) -> Bool {
+            if let saved = defaults.object(forKey: NormalizeTiming) as? Bool { return saved }
+            return defaults.bool(forKey: TimeNormalization) || defaults.bool(forKey: ScreenFrameClock)
+        }
     }
 
     struct Button {
@@ -46,6 +55,7 @@ struct OptionItem {
     struct Application {
         static let Allowlist = "allowlist"
         static let Applications = "applications"
+        static let LegacyV1Backup = "applications_backup_v1"
     }
 }
 
@@ -62,9 +72,10 @@ class Options {
 
     // 读取锁, 防止冲突
     private var readingOptionsLock = false
-    // JSON 编解码工具
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
+
+    // 按钮重映射持久化 (ButtonRemap Codable) 使用的 JSON 编解码器 (static: 不计入实例配置属性)
+    private static let encoder = JSONEncoder()
+    private static let decoder = JSONDecoder()
 
     // 常规
     var general = OPTIONS_GENERAL_DEFAULT() {
@@ -78,6 +89,9 @@ class Options {
     var scroll = OPTIONS_SCROLL_DEFAULT() {
         didSet { markChanged(.scroll) }
     }
+    var scrollNormalizeTiming = false {
+        didSet { if scrollNormalizeTiming != oldValue { markChanged(.scroll) } }
+    }
     // 按钮绑定
     var buttons = OPTIONS_BUTTONS_DEFAULT() {
         didSet { markChanged(.buttons) }
@@ -88,8 +102,13 @@ class Options {
     }
 
     /// 保留无法 decode 的 binding 原始 JSON 元素 (来自未来 Mos 版本).
-    /// 在 save 时再合回去, 防止用户升级后再降级时丢失新版数据.
-    fileprivate var preservedUnknownBindings: [Any] = []
+    /// 在 save 时按原索引合回去, 防止用户升级后再降级时丢失新版数据.
+    fileprivate var preservedUnknownBindings: [PreservedUnknownItem] = []
+    /// 保留无法 decode 的 Application 原始 JSON 元素 (防止单条损坏或未来版本数据清空整张应用表).
+    fileprivate var preservedUnknownApplications: [Any] = []
+    /// 批量更新事务深度 (> 0 时暂存脏组, 事务结束时按组去重统一派发观察者).
+    fileprivate var batchUpdateDepth = 0
+    fileprivate var batchedDirtyGroups: Set<OptionsGroup> = []
 
     // 变更订阅 (append-only; 订阅者均为进程级单例, 无注销需求)
     fileprivate var observers: [(groups: Set<OptionsGroup>, handler: (OptionsGroup) -> Void)] = []
@@ -105,6 +124,21 @@ class Options {
         defer { readingOptionsLock = false }
         body()
     }
+    /// 测试/基准钩子: 以内存固定默认值覆盖滚动配置, 不读写宿主 UserDefaults
+    func configureFixedDefaultsForTests(normalized: Bool, simTrackpad: Bool = false) {
+        withReadingLockForTests {
+            let defaults = OPTIONS_SCROLL_DEFAULT()
+            defaults.smoothSimTrackpad = simTrackpad
+            scroll = defaults
+            scrollNormalizeTiming = normalized
+            application = OPTIONS_APPLICATION_DEFAULT()
+        }
+    }
+    #if MOS_SCROLL_BENCHMARK
+    func configureBenchmark(normalized: Bool, simTrackpad: Bool = false) {
+        configureFixedDefaultsForTests(normalized: normalized, simTrackpad: simTrackpad)
+    }
+    #endif
     #endif
 }
 
@@ -118,11 +152,33 @@ extension Options {
         observers.append((groups: groups, handler: handler))
     }
 
+    /// 批量事务更新: 合并块内多次属性写入的观察者通知 (避免批量导入触发二次全量重编译).
+    func performBatchUpdate(_ body: () -> Void) {
+        assert(Thread.isMainThread, "Options.performBatchUpdate is main-thread-only")
+        batchUpdateDepth += 1
+        body()
+        batchUpdateDepth -= 1
+        guard batchUpdateDepth == 0, !readingOptionsLock, !batchedDirtyGroups.isEmpty else { return }
+        let groups = batchedDirtyGroups
+        batchedDirtyGroups.removeAll(keepingCapacity: true)
+        for group in OptionsGroup.allCases where groups.contains(group) {
+            for observer in observers where observer.groups.contains(group) {
+                observer.handler(group)
+            }
+            pendingSaveGroups.insert(group)
+        }
+        scheduleSaveFlush()
+    }
+
     /// 变更入口: 通知订阅者并调度该组的延迟写入 (同 tick 合并)
     func markChanged(_ group: OptionsGroup) {
         assert(Thread.isMainThread, "Options.markChanged is main-thread-only")
         // 读取期间 (readOptions) 抑制通知与保存
         guard !readingOptionsLock else { return }
+        if batchUpdateDepth > 0 {
+            batchedDirtyGroups.insert(group)
+            return
+        }
         for observer in observers where observer.groups.contains(group) {
             observer.handler(group)
         }
@@ -158,6 +214,7 @@ extension Options {
         #endif
         guard !AppRuntime.isRunningXCTest else { return }
         UserDefaults.standard.set("optionsExist", forKey: OptionItem.General.OptionsExist)
+        OptionsMigrator.writeCurrentVersionIfNotDowngrading(to: .standard)
         for group in groups { save(group: group) }
     }
 }
@@ -170,71 +227,42 @@ extension Options {
     // 从 UserDefaults 中读取到 currentOptions
     func readOptions() {
         // 配置项如果不存在则尝试用当前设置(默认设置)保存一次
-        if UserDefaults.standard.object(forKey: OptionItem.General.OptionsExist) == nil { saveOptions() }
+        if UserDefaults.standard.object(forKey: OptionItem.General.OptionsExist) == nil {
+            saveOptions()
+        } else if !AppRuntime.isRunningXCTest {
+            // 启动期幂等顺序迁移 (v1 -> v2, 降级保护不覆写更高版本号)
+            OptionsMigrator.migrateIfNeeded(defaults: .standard)
+        }
         // 锁定
         readingOptionsLock = true
-        // 常规
-        general.autoLaunch = LoginServiceKit.isExistLoginItems(at: Bundle.main.bundlePath)
-        general.hideStatusItem = UserDefaults.standard.bool(forKey: OptionItem.General.HideStatusItem)
-        // 更新
-        update.checkOnAppStart = UserDefaults.standard.bool(forKey: OptionItem.Update.CheckOnAppStart)
-        update.includingBetaVersion = UserDefaults.standard.bool(forKey: OptionItem.Update.IncludingBetaVersion)
-        // 滚动
-        scroll.smooth = UserDefaults.standard.bool(forKey: OptionItem.Scroll.Smooth)
-        scroll.reverse = UserDefaults.standard.bool(forKey: OptionItem.Scroll.Reverse)
-        if UserDefaults.standard.object(forKey: OptionItem.Scroll.ReverseVertical) == nil {
-            scroll.reverseVertical = true
-        } else {
-            scroll.reverseVertical = UserDefaults.standard.bool(forKey: OptionItem.Scroll.ReverseVertical)
-        }
-        if UserDefaults.standard.object(forKey: OptionItem.Scroll.ReverseHorizontal) == nil {
-            scroll.reverseHorizontal = true
-        } else {
-            scroll.reverseHorizontal = UserDefaults.standard.bool(forKey: OptionItem.Scroll.ReverseHorizontal)
-        }
-        scroll.dash = loadScrollHotkey(forKey: OptionItem.Scroll.Dash, default: OPTIONS_SCROLL_DEFAULT().dash)
-        scroll.toggle = loadScrollHotkey(forKey: OptionItem.Scroll.Toggle, default: OPTIONS_SCROLL_DEFAULT().toggle)
-        scroll.block = loadScrollHotkey(forKey: OptionItem.Scroll.Block, default: OPTIONS_SCROLL_DEFAULT().block)
-        if let storedStep = UserDefaults.standard.object(forKey: OptionItem.Scroll.Step) as? Double {
-            scroll.step = storedStep
-        } else {
-            scroll.step = OPTIONS_SCROLL_DEFAULT().step
-        }
-        if let storedSpeed = UserDefaults.standard.object(forKey: OptionItem.Scroll.Speed) as? Double {
-            scroll.speed = storedSpeed
-        } else {
-            scroll.speed = OPTIONS_SCROLL_DEFAULT().speed
-        }
-        if let storedDuration = UserDefaults.standard.object(forKey: OptionItem.Scroll.Duration) as? Double {
-            scroll.duration = storedDuration
-        } else {
-            scroll.duration = OPTIONS_SCROLL_DEFAULT().duration
-        }
-        if let storedDeadZone = UserDefaults.standard.object(forKey: OptionItem.Scroll.DeadZone) as? Double {
-            scroll.deadZone = storedDeadZone
-        } else {
-            scroll.deadZone = OPTIONS_SCROLL_DEFAULT().deadZone
-        }
-        scroll.smoothSimTrackpad = UserDefaults.standard.bool(forKey: OptionItem.Scroll.SmoothSimTrackpad)
-        if UserDefaults.standard.object(forKey: OptionItem.Scroll.SmoothVertical) == nil {
-            scroll.smoothVertical = true
-        } else {
-            scroll.smoothVertical = UserDefaults.standard.bool(forKey: OptionItem.Scroll.SmoothVertical)
-        }
-        if UserDefaults.standard.object(forKey: OptionItem.Scroll.SmoothHorizontal) == nil {
-            scroll.smoothHorizontal = true
-        } else {
-            scroll.smoothHorizontal = UserDefaults.standard.bool(forKey: OptionItem.Scroll.SmoothHorizontal)
-        }
-        // 按钮绑定
-        buttons.binding = loadButtonsData()
-        buttons.remaps = loadButtonRemapsData()
+        // 按 schema 表逐条读入
+        for entry in OptionsSchema.all { read(entry) }
+        // Outside the schema: the read falls back to two legacy experiment keys.
+        scrollNormalizeTiming = OptionItem.Scroll.readNormalizeTiming(from: .standard)
         ButtonUtils.shared.invalidateCache()
-        // 应用
-        application.allowlist = UserDefaults.standard.bool(forKey: OptionItem.Application.Allowlist)
-        application.applications = loadApplicationsData()
         // 解锁
         readingOptionsLock = false
+    }
+
+    // 按表读入单个条目 (各 case 语义与历史逐键读取一一对应)
+    private func read(_ entry: OptionsSchema.Entry) {
+        let defaults = UserDefaults.standard
+        switch entry.storage {
+        case let .loginItem(path):
+            self[keyPath: path] = LoginServiceKit.isExistLoginItems(at: Bundle.main.bundlePath)
+        case let .bool(key, whenMissing, path):
+            self[keyPath: path] = defaults.object(forKey: key) == nil ? whenMissing : defaults.bool(forKey: key)
+        case let .double(key, whenMissing, path):
+            self[keyPath: path] = defaults.object(forKey: key) as? Double ?? whenMissing()
+        case let .hotkey(key, defaultValue, path):
+            self[keyPath: path] = OptionsCodec.loadScrollHotkey(from: defaults, forKey: key, default: defaultValue())
+        case .buttonBindings:
+            buttons.binding = loadButtonsData()
+        case .buttonRemaps:
+            buttons.remaps = loadButtonRemapsData()
+        case .applications:
+            application.applications = loadApplicationsData()
+        }
     }
     
     // 同步写入全部配置 (首启播种与遗留路径; 常规变更走 markChanged 的脏组合并写入)
@@ -242,44 +270,46 @@ extension Options {
         guard !AppRuntime.isRunningXCTest else { return }
 
         if !readingOptionsLock {
-            // 标识配置项存在
+            // 标识配置项存在并写入当前 schema 版本号 (若磁盘为未来高版本则保留不降写)
             UserDefaults.standard.set("optionsExist", forKey: OptionItem.General.OptionsExist)
+            OptionsMigrator.writeCurrentVersionIfNotDowngrading(to: .standard)
             for group in OptionsGroup.allCases { save(group: group) }
         }
     }
 
     // 按组写入 UserDefaults (键与全量写入逐一对应, 零增减)
     private func save(group: OptionsGroup) {
-        switch group {
-        case .general:
-            UserDefaults.standard.set(general.hideStatusItem, forKey: OptionItem.General.HideStatusItem)
-        case .update:
-            UserDefaults.standard.set(update.checkOnAppStart, forKey: OptionItem.Update.CheckOnAppStart)
-            UserDefaults.standard.set(update.includingBetaVersion, forKey: OptionItem.Update.IncludingBetaVersion)
-        case .scroll:
-            UserDefaults.standard.set(scroll.smooth, forKey: OptionItem.Scroll.Smooth)
-            UserDefaults.standard.set(scroll.reverse, forKey: OptionItem.Scroll.Reverse)
-            UserDefaults.standard.set(scroll.reverseVertical, forKey: OptionItem.Scroll.ReverseVertical)
-            UserDefaults.standard.set(scroll.reverseHorizontal, forKey: OptionItem.Scroll.ReverseHorizontal)
-            saveScrollHotkey(scroll.dash, forKey: OptionItem.Scroll.Dash)
-            saveScrollHotkey(scroll.toggle, forKey: OptionItem.Scroll.Toggle)
-            saveScrollHotkey(scroll.block, forKey: OptionItem.Scroll.Block)
-            UserDefaults.standard.set(scroll.step, forKey: OptionItem.Scroll.Step)
-            UserDefaults.standard.set(scroll.speed, forKey: OptionItem.Scroll.Speed)
-            UserDefaults.standard.set(scroll.duration, forKey: OptionItem.Scroll.Duration)
-            UserDefaults.standard.set(scroll.deadZone, forKey: OptionItem.Scroll.DeadZone)
-            UserDefaults.standard.set(scroll.smoothSimTrackpad, forKey: OptionItem.Scroll.SmoothSimTrackpad)
-            UserDefaults.standard.set(scroll.smoothVertical, forKey: OptionItem.Scroll.SmoothVertical)
-            UserDefaults.standard.set(scroll.smoothHorizontal, forKey: OptionItem.Scroll.SmoothHorizontal)
-        case .buttons:
+        for entry in OptionsSchema.all where entry.group == group { write(entry) }
+        if group == .scroll {
+            UserDefaults.standard.set(scrollNormalizeTiming, forKey: OptionItem.Scroll.NormalizeTiming)
+        }
+    }
+
+    // 按表写出单个条目
+    private func write(_ entry: OptionsSchema.Entry) {
+        let defaults = UserDefaults.standard
+        switch entry.storage {
+        case .loginItem:
+            break // 状态源是系统登录项 (GeneralOptionsEffects 对账), 不写 UserDefaults
+        case let .bool(key, _, path):
+            defaults.set(self[keyPath: path], forKey: key)
+        case let .double(key, _, path):
+            defaults.set(self[keyPath: path], forKey: key)
+        case let .hotkey(key, _, path):
+            OptionsCodec.saveScrollHotkey(self[keyPath: path], to: defaults, forKey: key)
+        case .buttonBindings:
             saveButtonBindingsData()
+        case .buttonRemaps:
             saveButtonRemapsData()
-        case .application:
-            UserDefaults.standard.set(application.allowlist, forKey: OptionItem.Application.Allowlist)
-            if let applicationsData = application.applications.json() {
-                UserDefaults.standard.set(applicationsData, forKey: OptionItem.Application.Applications)
-            } else {
-                NSLog("Failed to serialize applications data, skipping save")
+        case let .applications(key):
+            do {
+                let applicationsData = try OptionsCodec.encodeApplications(
+                    application.applications.allElements,
+                    mergingUnknowns: preservedUnknownApplications
+                )
+                defaults.set(applicationsData, forKey: key)
+            } catch {
+                NSLog("Failed to serialize applications data: \(error), skipping save")
             }
         }
     }
@@ -289,68 +319,55 @@ extension Options {
         let rawValue = UserDefaults.standard.object(forKey: OptionItem.Button.Bindings)
         guard let data = rawValue as? Data else {
             if rawValue != nil {
-                NSLog("Button bindings data has wrong type: \(type(of: rawValue)), clearing corrupted data")
-                UserDefaults.standard.removeObject(forKey: OptionItem.Button.Bindings)
+                NSLog("Button bindings data has wrong type: \(type(of: rawValue)), leaving untouched and using empty bindings")
             }
             preservedUnknownBindings = []
             return []
         }
-        let result = Self.decodeButtonBindingsWithUnknowns(from: data)
-        preservedUnknownBindings = result.unknownElements
+        let result = OptionsCodec.decodeButtonBindingsWithIndexedUnknowns(from: data)
+        preservedUnknownBindings = result.unknownItems
         return result.bindings
     }
 
-    /// 容错解码 button binding 数组, 保留未识别条目原始 JSON.
-    ///
-    /// - 外层不是 JSON 数组 → 返回空, 视作配置丢失
-    /// - 单个 binding 解析失败 → 收集到 unknownElements (raw JSON), 不丢
-    ///
-    /// 这种 per-binding 容错设计支持向前兼容: 未来 Mos 版本写入的未知 payload
-    /// 不会导致整组绑定被擦掉, 也不会在 save 时被误删 (saveButtonBindingsData
-    /// 会把 preservedUnknownBindings 重新拼回数组末尾).
+    /// 容错解码 button binding 数组 (实现见 OptionsCodec, 此处保留既有调用面)
     static func decodeButtonBindingsWithUnknowns(
         from data: Data
     ) -> (bindings: [ButtonBinding], unknownElements: [Any]) {
-        guard let elements = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
-            NSLog("Button bindings data is not a JSON array, returning empty")
-            return (bindings: [], unknownElements: [])
-        }
-        let decoder = JSONDecoder()
-        var bindings: [ButtonBinding] = []
-        var unknown: [Any] = []
-        for element in elements {
-            guard JSONSerialization.isValidJSONObject(element),
-                  let elementData = try? JSONSerialization.data(withJSONObject: element) else {
-                continue   // 完全损坏的元素 (e.g. JSON null 顶级), 真正丢掉
-            }
-            if let binding = try? decoder.decode(ButtonBinding.self, from: elementData) {
-                bindings.append(binding)
-            } else {
-                unknown.append(element)
-            }
-        }
-        if !unknown.isEmpty {
-            NSLog("Preserved \(unknown.count) unparseable button binding(s) for round-trip (likely from a future Mos version)")
-        }
-        return (bindings: bindings, unknownElements: unknown)
+        return OptionsCodec.decodeButtonBindingsWithUnknowns(from: data)
     }
 
     /// Convenience wrapper: 只返回已识别的 bindings (供单测和不关心 unknowns 的调用方).
     static func decodeButtonBindings(from data: Data) -> [ButtonBinding] {
-        return decodeButtonBindingsWithUnknowns(from: data).bindings
+        return OptionsCodec.decodeButtonBindingsWithUnknowns(from: data).bindings
     }
 
-    // 保存按钮绑定数据 (合并 preservedUnknownBindings, 不丢弃未来版本数据)
+    /// 整体替换按钮绑定 (config import 用): 同时替换未知元素保留区, 保证落盘即文档内容
+    func replaceButtonBindings(_ bindings: [ButtonBinding], preservedUnknowns: [Any]) {
+        preservedUnknownBindings = preservedUnknowns.enumerated().map { idx, element in
+            PreservedUnknownItem(originalIndex: bindings.count + idx, rawJSON: element)
+        }
+        buttons.binding = bindings
+    }
+
+    /// 整体替换应用列表 (config import 用): 同时替换未知应用保留区
+    func replaceApplications(_ applications: [Application], preservedUnknowns: [Any]) {
+        preservedUnknownApplications = preservedUnknowns
+        application.applications = EnhanceArray<Application>(
+            withArray: applications,
+            matchKey: "path",
+            keyExtractor: { $0.path },
+            uniqueKey: true,
+            forObserver: { Options.shared.markChanged(.application) }
+        )
+    }
+
+    // 保存按钮绑定数据 (按原相对顺序合并 preservedUnknownBindings, 不丢弃未来版本数据)
     private func saveButtonBindingsData() {
         do {
-            let knownData = try encoder.encode(buttons.binding)
-            guard var merged = try JSONSerialization.jsonObject(with: knownData) as? [Any] else {
-                NSLog("Failed to round-trip known bindings to JSON array, skipping save")
-                return
-            }
-            // 把保留的未知元素拼回去 (放在末尾, 不影响已知 bindings 顺序)
-            merged.append(contentsOf: preservedUnknownBindings)
-            let mergedData = try JSONSerialization.data(withJSONObject: merged)
+            let mergedData = try OptionsCodec.encodeButtonBindings(
+                buttons.binding,
+                mergingIndexedUnknowns: preservedUnknownBindings
+            )
             UserDefaults.standard.set(mergedData, forKey: OptionItem.Button.Bindings)
         } catch {
             NSLog("Failed to encode button bindings data: \(error), skipping save")
@@ -367,7 +384,7 @@ extension Options {
             }
             return []
         }
-        guard let remaps = try? decoder.decode([ButtonRemap].self, from: data) else {
+        guard let remaps = try? Self.decoder.decode([ButtonRemap].self, from: data) else {
             NSLog("Failed to decode button remaps, clearing corrupted data")
             UserDefaults.standard.removeObject(forKey: OptionItem.Button.Remaps)
             return []
@@ -377,84 +394,36 @@ extension Options {
 
     // 保存按钮重映射 (新引擎)
     private func saveButtonRemapsData() {
-        guard let data = try? encoder.encode(buttons.remaps) else {
+        guard let data = try? Self.encoder.encode(buttons.remaps) else {
             NSLog("Failed to encode button remaps data, skipping save")
             return
         }
         UserDefaults.standard.set(data, forKey: OptionItem.Button.Remaps)
     }
 
-    // 加载滚动热键 (支持从旧版 Int 格式迁移)
-    private func loadScrollHotkey(forKey key: String, default defaultValue: ScrollHotkey?) -> ScrollHotkey? {
-        let rawValue = UserDefaults.standard.object(forKey: key)
-
-        // 新格式: Data (JSON encoded ScrollHotkey)
-        if let data = rawValue as? Data {
-            do {
-                return try decoder.decode(ScrollHotkey.self, from: data)
-            } catch {
-                NSLog("Failed to decode ScrollHotkey for \(key): \(error), using default")
-                return defaultValue
-            }
-        }
-
-        // 旧格式迁移: Int (keyboard keyCode only)
-        if let intValue = rawValue as? Int {
-            // 迁移为新格式
-            let hotkey = ScrollHotkey(type: .keyboard, code: UInt16(intValue))
-            saveScrollHotkey(hotkey, forKey: key)
-            return hotkey
-        }
-
-        // 无值时: 检查配置是否已存在
-        // 如果配置已存在但该键无值，说明用户主动删除了它，返回 nil
-        // 如果配置不存在（首次启动），返回默认值
-        let optionsExist = UserDefaults.standard.object(forKey: OptionItem.General.OptionsExist) != nil
-        return optionsExist ? nil : defaultValue
-    }
-
-    // 保存滚动热键
-    private func saveScrollHotkey(_ hotkey: ScrollHotkey?, forKey key: String) {
-        guard let hotkey = hotkey else {
-            UserDefaults.standard.removeObject(forKey: key)
-            return
-        }
-        do {
-            let data = try encoder.encode(hotkey)
-            UserDefaults.standard.set(data, forKey: key)
-        } catch {
-            NSLog("Failed to encode ScrollHotkey for \(key): \(error), skipping save")
-        }
-    }
-
-    // 安全加载应用列表数据
+    // 安全加载应用列表数据 (分层容错: 单条损坏/未来版本应用保留到 preservedUnknownApplications, 不清空合法应用)
     private func loadApplicationsData() -> EnhanceArray<Application> {
-        let defaultArray = EnhanceArray<Application>(
-            matchKey: "path",
-            forObserver: { Options.shared.markChanged(.application) }
-        )
+        let makeArray: ([Application]) -> EnhanceArray<Application> = { items in
+            EnhanceArray<Application>(
+                withArray: items,
+                matchKey: "path",
+                keyExtractor: { $0.path },
+                uniqueKey: true,
+                forObserver: { Options.shared.markChanged(.application) }
+            )
+        }
 
-        // 检查 UserDefaults 中的值类型
         let rawValue = UserDefaults.standard.object(forKey: OptionItem.Application.Applications)
         guard let data = rawValue as? Data else {
             if rawValue != nil {
-                NSLog("Applications data has wrong type: \(type(of: rawValue)), clearing corrupted data")
-                UserDefaults.standard.removeObject(forKey: OptionItem.Application.Applications)
+                NSLog("Applications data has wrong type: \(type(of: rawValue)), leaving untouched and using empty list")
             }
-            return defaultArray
+            preservedUnknownApplications = []
+            return makeArray([])
         }
 
-        // 尝试解析
-        do {
-            return try EnhanceArray<Application>(
-                withData: data,
-                matchKey: "path",
-                forObserver: { Options.shared.markChanged(.application) }
-            )
-        } catch {
-            NSLog("Failed to decode applications data: \(error), resetting to defaults")
-            UserDefaults.standard.removeObject(forKey: OptionItem.Application.Applications)
-            return defaultArray
-        }
+        let decoded = OptionsCodec.decodeApplicationsWithUnknowns(from: data)
+        preservedUnknownApplications = decoded.unknownElements
+        return makeArray(decoded.applications)
     }
 }

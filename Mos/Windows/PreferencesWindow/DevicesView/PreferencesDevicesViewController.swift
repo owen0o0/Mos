@@ -47,7 +47,8 @@ class PreferencesDevicesViewController: NSViewController {
         view.frame.size = Self.preferredSize
         preferredContentSize = Self.preferredSize
         DispatchQueue.main.async { [weak self] in
-            (self?.parent as? PreferencesTabViewController)?.updateWindowSize()
+            guard let self = self, let parent = self.parent as? PreferencesTabViewController else { return }
+            parent.updateWindowSize(for: self)
         }
     }
 
