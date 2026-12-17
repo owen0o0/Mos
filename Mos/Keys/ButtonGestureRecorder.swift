@@ -79,7 +79,8 @@ final class ButtonGestureRecorder {
         resetSession()
 
         keyPopover = KeyPopover()
-        keyPopover?.show(at: sourceView)
+        // 与原版录制弹窗一致: 点击其他位置不自动关闭, 由 ESC 或超时结束录制.
+        keyPopover?.show(at: sourceView, behavior: .applicationDefined)
         LogiCenter.shared.beginKeyRecording(includingPrimaryButtons: false)
 
         installEventTap()
@@ -178,6 +179,38 @@ final class ButtonGestureRecorder {
         finalize(.scroll, level: 1)
     }
 
+    /// 键盘快捷键触发: 有修饰键的普通按键, 或不带修饰键的功能键 (与旧版组合键录制一致).
+    func handleKeyDown(code: UInt16, modifiers: CGEventFlags) {
+        assertMainThread()
+        guard isRecording, currentButton == nil else { return }
+        if code == KeyCode.escape {
+            cancel()
+            return
+        }
+
+        let event = InputEvent(
+            type: .keyboard,
+            code: code,
+            modifiers: modifiers,
+            phase: .down,
+            source: .hidPP,
+            device: nil
+        )
+        guard event.isRecordable else {
+            keyPopover?.keyPreview.shakeWarning()
+            keyPopover?.showHint(.modifierFirst)
+            return
+        }
+        finalizeKeyboard(code: code, modifiers: modifiers)
+    }
+
+    /// 仅用于录制期间的修饰键预览 (不把单独的修饰键当成完整快捷键).
+    func handleModifierFlagsChanged(_ event: CGEvent) {
+        assertMainThread()
+        guard isRecording, currentButton == nil else { return }
+        keyPopover?.keyPreview.updateForRecording(from: event)
+    }
+
     func handlePoll() {
         assertMainThread()
         guard isRecording, currentButton != nil, !dragDetected, let pressLocation else { return }
@@ -220,6 +253,17 @@ final class ButtonGestureRecorder {
 
     private func finalizeClick() {
         finalize(.click, level: min(max(clickCount, 1), 3))
+    }
+
+    private func finalizeKeyboard(code: UInt16, modifiers: CGEventFlags) {
+        let trigger = ButtonTrigger(
+            buttonNumber: code,
+            level: 1,
+            duration: .click,
+            eventType: .keyboard
+        )
+        stopRecording()
+        delegate?.buttonGestureRecorder(self, didRecord: code, modifiers: modifiers, trigger: trigger)
     }
 
     private func finalize(_ duration: ButtonTriggerDuration, level: Int) {
@@ -266,10 +310,11 @@ final class ButtonGestureRecorder {
         let leftUp = CGEventMask(1 << CGEventType.otherMouseUp.rawValue)
         let scroll = CGEventMask(1 << CGEventType.scrollWheel.rawValue)
         let keyDown = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        let flagsChanged = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
 
         do {
             interceptor = try Interceptor(
-                event: leftDown | leftUp | scroll | keyDown,
+                event: leftDown | leftUp | scroll | keyDown | flagsChanged,
                 handleBy: { (_, type, event, _) in
                     let recorder = ButtonGestureRecorder.activeRecorder
                     // Mos 合成事件不消费 (避免吞掉平滑滚动等)
@@ -296,13 +341,17 @@ final class ButtonGestureRecorder {
                         }
                         return Unmanaged.passUnretained(event)
                     case .keyDown:
-                        if event.keyCode == KeyCode.escape {
-                            DispatchQueue.main.async {
-                                recorder?.cancel()
-                            }
-                            return nil
+                        let code = event.keyCode
+                        let modifiers = event.flags
+                        DispatchQueue.main.async {
+                            recorder?.handleKeyDown(code: code, modifiers: modifiers)
                         }
-                        return Unmanaged.passUnretained(event)
+                        return nil
+                    case .flagsChanged:
+                        DispatchQueue.main.async {
+                            recorder?.handleModifierFlagsChanged(event)
+                        }
+                        return nil
                     default:
                         return Unmanaged.passUnretained(event)
                     }

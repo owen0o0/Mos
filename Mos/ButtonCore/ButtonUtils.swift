@@ -38,7 +38,7 @@ class ButtonUtils {
     private var isDirty = true
     /// 按钮重映射缓存 (本地新引擎)
     private var cachedRemaps: [ButtonRemap] = []
-    private var cachedRemapsByButton: [UInt16: [ButtonRemap]] = [:]
+    private var cachedRemapsByTriggerKey: [ButtonBindingTriggerKey: [ButtonRemap]] = [:]
 
     /// 供 P2 ButtonInterceptionPlan 判断是否需要保持 ButtonCore 主动拦截 tap
     var hasAnyEnabledBindingAcrossAllScopes: Bool {
@@ -114,14 +114,21 @@ class ButtonUtils {
 
     /// 获取指定按钮的重映射候选
     func getRemaps(for button: UInt16) -> [ButtonRemap] {
+        return getRemaps(for: .mouse, code: button)
+    }
+
+    /// 获取指定触发类型的重映射候选 (鼠标按钮或键盘快捷键)
+    func getRemaps(for eventType: EventType, code: UInt16) -> [ButtonRemap] {
         refreshCacheIfNeeded()
-        return cachedRemapsByButton[button] ?? []
+        return cachedRemapsByTriggerKey[
+            ButtonBindingTriggerKey(type: eventType, code: code)
+        ] ?? []
     }
 
     /// 当前修饰键下该按钮配置的最大点击层级 (0 = 无匹配 remap)
     func maxLevel(for button: UInt16, modifiers: CGEventFlags) -> Int {
         var result = 0
-        for remap in getRemaps(for: button) where remap.isEnabled {
+        for remap in getRemaps(for: .mouse, code: button) where remap.isEnabled {
             guard remap.precondition.matchPriority(for: modifiers) != nil else { continue }
             result = max(result, remap.trigger.level)
         }
@@ -135,7 +142,7 @@ class ButtonUtils {
         duration: ButtonTriggerDuration,
         modifiers: CGEventFlags
     ) -> ButtonRemap? {
-        let candidates = getRemaps(for: button).filter {
+        let candidates = getRemaps(for: .mouse, code: button).filter {
             $0.isEnabled &&
             $0.trigger.level == level &&
             $0.trigger.duration == duration
@@ -150,6 +157,22 @@ class ButtonUtils {
             }
         }
         return best
+    }
+
+    /// 匹配键盘快捷键触发: 与旧版组合键录制语义一致, 修饰键必须精确匹配
+    /// (函数键可以不带修饰键). 键盘触发没有单击层级, 取第一个精确匹配的 remap.
+    func keyboardRemap(for event: InputEvent) -> ButtonRemap? {
+        guard event.type == .keyboard else { return nil }
+        let candidates = getRemaps(for: .keyboard, code: event.code)
+        let mask = UInt(KeyCode.modifiersMask)
+        let actual = UInt(event.modifiers.rawValue) & mask
+        for remap in candidates where remap.isEnabled {
+            let expected = remap.precondition.keyboardModifiers & mask
+            if expected == actual {
+                return remap
+            }
+        }
+        return nil
     }
 
     /// 标记缓存失效 (绑定或应用策略变更后调用)
@@ -169,7 +192,9 @@ class ButtonUtils {
         guard isDirty else { return }
         recompileAllPolicies()
         cachedRemaps = Options.shared.buttons.remaps
-        cachedRemapsByButton = Dictionary(grouping: cachedRemaps) { $0.trigger.buttonNumber }
+        cachedRemapsByTriggerKey = Dictionary(grouping: cachedRemaps) {
+            ButtonBindingTriggerKey(type: $0.trigger.eventType, code: $0.trigger.buttonNumber)
+        }
         isDirty = false
     }
 

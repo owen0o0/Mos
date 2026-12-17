@@ -15,9 +15,13 @@ class PreferencesButtonsViewController: NSViewController {
 
     // MARK: - Data
     private var buttonRemaps: [ButtonRemap] = []
-    /// 分组平铺展示行: 每个鼠标按键一个 2 级标题行, 其后是该按键的绑定行
+    fileprivate struct ButtonGroupKey: Hashable {
+        let eventType: EventType
+        let code: UInt16
+    }
+    /// 分组平铺展示行: 每个鼠标按键/键盘快捷键组一个 2 级标题行, 其后是该组的绑定行
     fileprivate enum ButtonDisplayRow {
-        case header(button: UInt16)
+        case header(ButtonGroupKey)
         case remap(ButtonRemap)
     }
     private var buttonDisplayRows: [ButtonDisplayRow] = []
@@ -134,13 +138,19 @@ extension PreferencesButtonsViewController {
         toggleNoDataHint()
     }
 
-    /// 按鼠标按键分组重建平铺展示行 (按键号升序, 组内保持配置顺序)
+    /// 按触发类型+按键号分组重建平铺展示行 (鼠标按键在前, 同组内保持配置顺序)
     private func rebuildDisplayRows() {
         var rows: [ButtonDisplayRow] = []
-        let grouped = Dictionary(grouping: buttonRemaps, by: { $0.trigger.buttonNumber })
-        for button in grouped.keys.sorted() {
-            rows.append(.header(button: button))
-            for remap in grouped[button] ?? [] {
+        let grouped = Dictionary(grouping: buttonRemaps) {
+            ButtonGroupKey(eventType: $0.trigger.eventType, code: $0.trigger.buttonNumber)
+        }
+        let groups = grouped.keys.sorted { lhs, rhs in
+            if lhs.eventType != rhs.eventType { return lhs.eventType == .mouse }
+            return lhs.code < rhs.code
+        }
+        for group in groups {
+            rows.append(.header(group))
+            for remap in grouped[group] ?? [] {
                 rows.append(.remap(remap))
             }
         }
@@ -175,7 +185,11 @@ extension PreferencesButtonsViewController {
     }
     
     private func addRecordedEvent(button: UInt16, modifiers: CGEventFlags, trigger: ButtonTrigger) {
-        let precondition = ButtonPrecondition(keyboardModifiers: UInt(modifiers.rawValue))
+        // 键盘触发与旧版组合键语义一致, 只存修饰键掩码; 鼠标触发保留原 flags 行为.
+        let storedModifiers = trigger.eventType == .keyboard
+            ? modifiers.rawValue & KeyCode.modifiersMask
+            : modifiers.rawValue
+        let precondition = ButtonPrecondition(keyboardModifiers: UInt(storedModifiers))
         let normalizedDuplicate = buttonRemaps.contains {
             $0.trigger == trigger && $0.precondition == precondition
         }
@@ -199,7 +213,9 @@ extension PreferencesButtonsViewController {
         rebuildDisplayRows()
         tableView.reloadData()
         toggleNoDataHint()
-        notifyBLEHIDPPUnstableIfNeeded(for: button)
+        if trigger.eventType == .mouse {
+            notifyBLEHIDPPUnstableIfNeeded(for: button)
+        }
         syncViewWithOptions()
     }
 
@@ -299,8 +315,8 @@ extension PreferencesButtonsViewController: NSTableViewDelegate, NSTableViewData
         guard let tableColumnIdentifier = tableColumn?.identifier else { return nil }
 
         // 分组标题行 (2 级次要 title)
-        if case .header(let button) = buttonDisplayRows[row] {
-            return makeGroupHeaderView(button: button)
+        if case .header(let group) = buttonDisplayRows[row] {
+            return makeGroupHeaderView(for: group)
         }
 
         // 绑定行
@@ -325,7 +341,7 @@ extension PreferencesButtonsViewController: NSTableViewDelegate, NSTableViewData
     }
 
     /// 分组标题: 次要样式 (小字号 + 次级颜色), 展示按键名称与编号
-    private func makeGroupHeaderView(button: UInt16) -> NSView? {
+    private func makeGroupHeaderView(for group: ButtonGroupKey) -> NSView? {
         let identifier = NSUserInterfaceItemIdentifier("ButtonGroupHeaderCell")
         let cell: NSTableCellView
         if let reused = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTableCellView {
@@ -345,8 +361,13 @@ extension PreferencesButtonsViewController: NSTableViewDelegate, NSTableViewData
                 label.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -8),
             ])
         }
-        let name = KeyCode.mouseMap[button] ?? "Mouse(\(button))"
-        let title = name.contains("\(button)") ? name : "\(name) (\(button))"
+        let title: String
+        if group.eventType == .keyboard {
+            title = NSLocalizedString("buttons_group_keyboard_shortcuts", comment: "Button settings group header for keyboard shortcut triggers")
+        } else {
+            let name = KeyCode.mouseMap[group.code] ?? "Mouse(\(group.code))"
+            title = name.contains("\(group.code)") ? name : "\(name) (\(group.code))"
+        }
         cell.textField?.stringValue = title
         return cell
     }
@@ -382,7 +403,7 @@ extension PreferencesButtonsViewController: NSTableViewDelegate, NSTableViewData
         guard row < buttonDisplayRows.count,
               case .remap(let remap) = buttonDisplayRows[row] else { return nil }
         let event = InputEvent(
-            type: .mouse,
+            type: remap.trigger.eventType,
             code: remap.trigger.buttonNumber,
             modifiers: CGEventFlags(rawValue: UInt64(remap.precondition.keyboardModifiers)),
             phase: .down,
@@ -390,6 +411,9 @@ extension PreferencesButtonsViewController: NSTableViewDelegate, NSTableViewData
             device: nil
         )
         let components = event.displayComponents
+        if remap.trigger.eventType == .keyboard {
+            return components.joined(separator: " ")
+        }
         // 去掉第一项（修饰键），只保留实际按键用于匹配
         let keyOnly = components.count > 1 ? Array(components.dropFirst()) : components
         return keyOnly.joined(separator: " ")

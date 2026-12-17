@@ -75,21 +75,53 @@ enum ButtonTriggerDuration: String, Codable, CaseIterable {
 }
 
 // MARK: - ButtonTrigger
-/// 触发条件: 哪个按钮、第几次点击、单击还是长按
+/// 触发条件: 哪个按钮/键盘快捷键、第几次点击、单击还是长按
 ///
 /// `buttonNumber` 与 InputEvent.code 使用同一套编码:
 /// - 原生鼠标按钮: CG 事件按钮号 (0=左, 1=右, 2=中, 3=后退, 4=前进, ...)
 /// - Logi HID++ 按键: >= 1000 的 Mos 码
+/// - 键盘快捷键: `eventType == .keyboard` 时为虚拟键码
 struct ButtonTrigger: Codable, Equatable {
+    /// 触发事件类型; 缺省为鼠标按钮 (旧版本数据)
+    let eventType: EventType
     let buttonNumber: UInt16
     /// 点击层级: 1=单击, 2=双击, 3=三击 ...
     let level: Int
     let duration: ButtonTriggerDuration
 
-    init(buttonNumber: UInt16, level: Int = 1, duration: ButtonTriggerDuration = .click) {
+    init(
+        buttonNumber: UInt16,
+        level: Int = 1,
+        duration: ButtonTriggerDuration = .click,
+        eventType: EventType = .mouse
+    ) {
+        self.eventType = eventType
         self.buttonNumber = buttonNumber
         self.level = level
         self.duration = duration
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case eventType
+        case buttonNumber
+        case level
+        case duration
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        eventType = try container.decodeIfPresent(EventType.self, forKey: .eventType) ?? .mouse
+        buttonNumber = try container.decode(UInt16.self, forKey: .buttonNumber)
+        level = try container.decode(Int.self, forKey: .level)
+        duration = try container.decode(ButtonTriggerDuration.self, forKey: .duration)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(eventType, forKey: .eventType)
+        try container.encode(buttonNumber, forKey: .buttonNumber)
+        try container.encode(level, forKey: .level)
+        try container.encode(duration, forKey: .duration)
     }
 }
 

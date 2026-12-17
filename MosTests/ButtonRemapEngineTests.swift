@@ -76,6 +76,27 @@ final class ButtonRemapEngineTests: XCTestCase {
 
     // MARK: - 基础路径
 
+    func testKeyboardShortcut_consumesDownAndReleasesStatefulAction() {
+        Options.shared.buttons.remaps = [
+            ButtonRemap(
+                trigger: ButtonTrigger(buttonNumber: 8, eventType: .keyboard),
+                precondition: ButtonPrecondition(keyboardModifiers: UInt(CGEventFlags.maskCommand.rawValue)),
+                effect: .scrollModification(kind: .zoom)
+            )
+        ]
+        ButtonUtils.shared.invalidateCache()
+
+        let down = InputEvent(type: .keyboard, code: 8, modifiers: .maskCommand, phase: .down, source: .hidPP, device: nil)
+        let up = InputEvent(type: .keyboard, code: 8, modifiers: .maskCommand, phase: .up, source: .hidPP, device: nil)
+        let unmatched = InputEvent(type: .keyboard, code: 8, modifiers: [.maskCommand, .maskShift], phase: .down, source: .hidPP, device: nil)
+
+        XCTAssertEqual(InputProcessor.shared.process(unmatched), .passthrough)
+        XCTAssertEqual(InputProcessor.shared.process(down), .consumed)
+        XCTAssertTrue(ScrollCore.shared.activeScrollModifications.contains(.zoom))
+        XCTAssertEqual(InputProcessor.shared.process(up), .consumed)
+        XCTAssertFalse(ScrollCore.shared.activeScrollModifications.contains(.zoom))
+    }
+
     func testSingleClickMouseAction_firesOnRelease() {
         Options.shared.buttons.remaps = [
             makeRemap(button: 3, effect: .systemShortcut(identifier: "mouseLeftClick"))

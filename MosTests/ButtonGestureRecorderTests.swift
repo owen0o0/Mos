@@ -130,4 +130,35 @@ final class ButtonGestureRecorderTests: XCTestCase {
         runMainLoop(0.15)
         XCTAssertEqual(delegate.recorded[0].modifiers, CGEventFlags.maskCommand)
     }
+
+    func testKeyboardShortcut_recordsKeyboardTrigger() {
+        recorder.handleKeyDown(code: 8, modifiers: .maskCommand)
+        XCTAssertEqual(delegate.recorded.count, 1)
+        XCTAssertEqual(
+            delegate.recorded[0].trigger,
+            ButtonTrigger(buttonNumber: 8, level: 1, duration: .click, eventType: .keyboard)
+        )
+        XCTAssertEqual(delegate.recorded[0].modifiers, .maskCommand)
+        XCTAssertFalse(recorder.isRecording)
+    }
+
+    func testKeyboardShortcut_functionKeyDoesNotNeedModifiers() {
+        recorder.handleKeyDown(code: KeyCode.F1, modifiers: [])
+        XCTAssertEqual(delegate.recorded.count, 1)
+        XCTAssertEqual(delegate.recorded[0].trigger.eventType, .keyboard)
+        XCTAssertEqual(delegate.recorded[0].trigger.buttonNumber, KeyCode.F1)
+    }
+
+    func testKeyboardShortcut_plainLetterIsRejected() {
+        recorder.handleKeyDown(code: 0, modifiers: [])
+        XCTAssertTrue(delegate.recorded.isEmpty)
+        XCTAssertTrue(recorder.isRecording)
+    }
+
+    func testKeyboardShortcut_escapeCancels() {
+        recorder.handleKeyDown(code: KeyCode.escape, modifiers: [])
+        XCTAssertTrue(delegate.recorded.isEmpty)
+        XCTAssertEqual(delegate.cancelledCount, 1)
+        XCTAssertFalse(recorder.isRecording)
+    }
 }

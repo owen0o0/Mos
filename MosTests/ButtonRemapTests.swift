@@ -82,6 +82,25 @@ final class ButtonRemapTests: XCTestCase {
         }
     }
 
+    func testButtonTrigger_legacyDecodeDefaultsToMouse() throws {
+        let legacy = #"{"buttonNumber":3,"level":1,"duration":"click"}"#.data(using: .utf8)!
+        let decoded = try decoder.decode(ButtonTrigger.self, from: legacy)
+        XCTAssertEqual(decoded.eventType, .mouse)
+        XCTAssertEqual(decoded.buttonNumber, 3)
+    }
+
+    func testButtonTrigger_keyboardRoundtrips() throws {
+        let trigger = ButtonTrigger(
+            buttonNumber: 8,
+            level: 1,
+            duration: .click,
+            eventType: .keyboard
+        )
+        let decoded = try decoder.decode(ButtonTrigger.self, from: encoder.encode(trigger))
+        XCTAssertEqual(decoded, trigger)
+        XCTAssertEqual(decoded.eventType, .keyboard)
+    }
+
     // MARK: - Precondition matching
 
     func testMatchPriority_requiresAllConfiguredModifiers() {
@@ -149,6 +168,38 @@ final class ButtonRemapTests: XCTestCase {
 
     func testButtonUtils_hasButtonRemaps_falseWhenEmpty() {
         XCTAssertFalse(ButtonUtils.shared.hasButtonRemaps)
+    }
+
+    func testButtonUtils_keyboardRemapRequiresExactModifiers() {
+        let command = UInt(CGEventFlags.maskCommand.rawValue)
+        let remap = ButtonRemap(
+            trigger: ButtonTrigger(buttonNumber: 8, eventType: .keyboard),
+            precondition: ButtonPrecondition(keyboardModifiers: command),
+            effect: .systemShortcut(identifier: "copy")
+        )
+        Options.shared.buttons.remaps = [remap]
+        ButtonUtils.shared.invalidateCache()
+
+        let exact = InputEvent(
+            type: .keyboard,
+            code: 8,
+            modifiers: .maskCommand,
+            phase: .down,
+            source: .hidPP,
+            device: nil
+        )
+        XCTAssertEqual(ButtonUtils.shared.keyboardRemap(for: exact), remap)
+
+        let extraShift = InputEvent(
+            type: .keyboard,
+            code: 8,
+            modifiers: [.maskCommand, .maskShift],
+            phase: .down,
+            source: .hidPP,
+            device: nil
+        )
+        XCTAssertNil(ButtonUtils.shared.keyboardRemap(for: extraShift))
+        XCTAssertTrue(ButtonUtils.shared.getRemaps(for: 8).isEmpty, "keyboard triggers must not enter the mouse remap table")
     }
 
     // MARK: - OPTIONS_BUTTONS_DEFAULT 兼容

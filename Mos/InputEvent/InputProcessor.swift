@@ -120,15 +120,18 @@ class InputProcessor: ModifierFlagsProviding {
     /// - Returns: .consumed 表示事件已处理, .passthrough 表示未匹配
     func process(_ event: InputEvent) -> InputResult {
         assertMainThread()
-        // 新引擎启用后, 鼠标按钮走 ClickCycle; 键盘事件不再作为绑定触发
+        // 新引擎启用后, 鼠标按钮走 ClickCycle; 键盘快捷键走 keyboardRemap
         if ButtonUtils.shared.hasButtonRemaps {
             return processButtonRemapEngine(event)
         }
         return processLegacy(event)
     }
 
-    /// 新引擎: 鼠标按钮 → ClickCycle, 键盘事件仅 passthrough (虚拟修饰键注入由 ButtonCore 完成)
+    /// 新引擎: 鼠标按钮 → ClickCycle, 键盘事件 → keyboardRemap
     private func processButtonRemapEngine(_ event: InputEvent) -> InputResult {
+        if event.type == .keyboard {
+            return processKeyboardRemapEngine(event)
+        }
         guard event.type == .mouse else {
             return .passthrough
         }
@@ -142,6 +145,41 @@ class InputProcessor: ModifierFlagsProviding {
                 ? .consumed
                 : .passthrough
         }
+    }
+
+    /// 新引擎键盘触发: 精确匹配键盘快捷键后执行 effect.
+    /// 与旧组合键触发一致: 按下沿执行/进入 stateful 会话, 抬起沿释放 stateful 动作.
+    private func processKeyboardRemapEngine(_ event: InputEvent) -> InputResult {
+        if event.phase == .up {
+            return releaseActiveBinding(for: event) ? .consumed : .passthrough
+        }
+        guard let remap = ButtonUtils.shared.keyboardRemap(for: event),
+              let action = ShortcutExecutor.shared.resolve(effect: remap.effect) else {
+            return .passthrough
+        }
+
+        if action.executionMode == .trigger {
+            ShortcutExecutor.shared.execute(action: action, phase: .down, inputModifiers: event.modifiers)
+            return .consumed
+        }
+
+        let key = TriggerKey(type: event.type, code: event.code)
+        if let existing = activeBindings.removeValue(forKey: key) {
+            ShortcutExecutor.shared.execute(
+                action: existing.action,
+                phase: .up,
+                mouseSessionID: existing.mouseSessionID,
+                inputModifiers: event.modifiers
+            )
+        }
+        let executionResult = ShortcutExecutor.shared.execute(action: action, phase: .down, inputModifiers: event.modifiers)
+        activeBindings[key] = ActiveBindingSession(
+            action: action,
+            mouseSessionID: executionResult.mouseSessionID,
+            mosScrollTapReplay: nil
+        )
+        recomputeActiveModifierFlags()
+        return .consumed
     }
 
     /// 旧引擎: 键盘/鼠标绑定 (新引擎未启用时的过渡路径)

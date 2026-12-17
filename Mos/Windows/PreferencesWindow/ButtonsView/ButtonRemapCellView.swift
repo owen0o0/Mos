@@ -88,7 +88,7 @@ class ButtonRemapCellView: NSTableCellView, NSMenuDelegate {
     }
 
     private func isLogiTrigger(_ remap: ButtonRemap) -> Bool {
-        return remap.trigger.buttonNumber >= 1000
+        return remap.trigger.eventType == .mouse && remap.trigger.buttonNumber >= 1000
     }
 
     // MARK: - 按键显示
@@ -104,7 +104,7 @@ class ButtonRemapCellView: NSTableCellView, NSMenuDelegate {
         ])
 
         let event = InputEvent(
-            type: .mouse,
+            type: remap.trigger.eventType,
             code: remap.trigger.buttonNumber,
             modifiers: CGEventFlags(rawValue: UInt64(remap.precondition.keyboardModifiers)),
             phase: .down,
@@ -112,10 +112,13 @@ class ButtonRemapCellView: NSTableCellView, NSMenuDelegate {
             device: nil
         )
         // 触发类型徽标 (单击/长按/双击/三击/按住并拖动/按住并滚动)
-        keyPreview.update(from: event.displayComponents + [triggerTypeTitle(for: remap.trigger)], status: .normal)
+        let components = event.displayComponents + (triggerTypeTitle(for: remap.trigger).map { [$0] } ?? [])
+        keyPreview.update(from: components, status: .normal)
     }
 
-    private func triggerTypeTitle(for trigger: ButtonTrigger) -> String {
+    private func triggerTypeTitle(for trigger: ButtonTrigger) -> String? {
+        // 键盘快捷键没有单击层级/按住等鼠标手势语义
+        guard trigger.eventType == .mouse else { return nil }
         switch trigger.duration {
         case .click:
             switch trigger.level {
@@ -590,8 +593,8 @@ extension ButtonRemapCellView: KeyRecorderDelegate {
 
     func validateRecordedEvent(_ recorder: KeyRecorder, event: InputEvent) -> Bool {
         guard let remap = currentRemap else { return true }
-        // 不允许把"触发按钮本身"录成自定义键 (会造成递归)
-        return !(event.type == .mouse && event.code == remap.trigger.buttonNumber)
+        // 不允许把"触发按钮/快捷键本身"录成自定义键 (会造成递归)
+        return !(event.type == remap.trigger.eventType && event.code == remap.trigger.buttonNumber)
     }
 
     private func restoreDisplayAfterRejectedCustomRecording() {
